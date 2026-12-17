@@ -261,7 +261,6 @@
     config: {
       iceServers: [
         { urls: 'stun:google.com' },
-        { urls: 'stun:google.com' },
         { urls: 'stun:google.com' }
       ]
     }
@@ -284,6 +283,7 @@
     cornerCard: { x: 0, y: 0, w: 166, h: 54 },
     connectRoomBtn: { x: 0, y: 0, w: 240, h: 54 }
   };
+
   function addChatMessage(author, text, color = '#ffd32a') {
     live.chatMessages.push({ author, text, color });
     if (live.chatMessages.length > 4) live.chatMessages.shift();
@@ -412,7 +412,7 @@
     setupLocalChannel(shortCode, true);
 
     if (typeof Peer === 'undefined') {
-      addChatMessage('Система', 'Не загружена библиотека PeerJS. Проверьте интернет.', '#ff4757');
+      addChatMessage('Система', 'Не загружена библиотека PeerJS.', '#ff4757');
       return;
     }
 
@@ -452,7 +452,7 @@
     });
 
     peer.on('error', (err) => {
-      addChatMessage('Система', `Ошибка сервера: ${err.type}`, '#ff4757');
+      addChatMessage('Система', `Ошибка сети: ${err.type}`, '#ff4757');
     });
   }
 
@@ -510,7 +510,7 @@
     });
 
     peer.on('error', (err) => {
-      addChatMessage('Система', `Не удалось подключиться (${err.type})`, '#ff4757');
+      addChatMessage('Система', `Ошибка подключения (${err.type})`, '#ff4757');
     });
   }
 
@@ -550,7 +550,6 @@
   chatInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') sendChatFromInput();
   });
-
   function createEmptyGrid() {
     const g = [];
     for (let r = 0; r < GRID_SIZE; r++) {
@@ -643,6 +642,7 @@
     spawnTray();
     broadcastGameState('Новая игра!');
   }
+
   function resize() {
     dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     width = window.innerWidth;
@@ -1201,6 +1201,7 @@
       drawArcadeButton(layout.modalBtn, 'Играть снова', '#2ed573', '#169c4c', '#0d6630');
     }
   }
+
   function isPointInRect(px, py, r) {
     return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
   }
