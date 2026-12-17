@@ -4,20 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <title>Block Blast Live</title>
-<script>
-  (function() {
-    var s = document.createElement('script');
-    s.src = 'https://cdn.jsdelivr' + '.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
-    s.onerror = function() {
-      var fallback = document.createElement('script');
-      fallback.src = 'https://unpkg' + '.com/peerjs@1.5.4/dist/peerjs.min.js';
-      document.head.appendChild(fallback);
-    };
-    document.head.appendChild(s);
-  })();
-</script>
 <style>
-
   * {
     box-sizing: border-box;
     margin: 0;
@@ -267,24 +254,13 @@
     gameOverAnimTimer: 0,
     lastTime: 0
   };
-
-    const PEER_CONFIG = {
-    debug: 0,
-    config: {
-      iceServers: [
-        { urls: 'stun:stun.l.' + 'google.com:19302' },
-        { urls: 'stun:stun1.l.' + 'google.com:19302' }
-      ]
-    }
-  };
-
   const live = {
     screen: 'menu',
-    peer: null,
+    ws: null,
     localChannel: null,
     roomId: '',
-    connections: [],
-    hostConn: null,
+    clientId: 'u_' + Math.random().toString(36).slice(2, 9),
+    onlineUsers: new Set(),
     onlineCount: 0,
     likes: 0,
     chatMessages: [],
@@ -293,7 +269,8 @@
     menuButtons: [],
     backBtn: { x: 14, y: 14, w: 92, h: 36 },
     cornerCard: { x: 0, y: 0, w: 166, h: 54 },
-    connectRoomBtn: { x: 0, y: 0, w: 240, h: 54 }
+    connectRoomBtn: { x: 0, y: 0, w: 240, h: 54 },
+    pingTimer: null
   };
 
   function addChatMessage(author, text, color = '#ffd32a') {
@@ -315,99 +292,197 @@
     }
   }
 
+  function encodeMqttStr(str) {
+    const enc = new TextEncoder().encode(str);
+    const out = new Uint8Array(2 + enc.length);
+    out[0] = (enc.length >> 8) & 0xff;
+    out[1] = enc.length & 0xff;
+    out.set(enc, 2);
+    return out;
+  }
+
+  function encodeMqttPacket(type, body) {
+    let len = body.length;
+    const lenBytes = [];
+    do {
+      let digit = len % 128;
+      len = Math.floor(len / 128);
+      if (len > 0) digit |= 0x80;
+      lenBytes.push(digit);
+    } while (len > 0);
+    const pkt = new Uint8Array(1 + lenBytes.length + body.length);
+    pkt[0] = type;
+    pkt.set(lenBytes, 1);
+    pkt.set(body, 1 + lenBytes.length);
+    return pkt;
+  }
+
+  function concatBytes(...arrays) {
+    const total = arrays.reduce((s, a) => s + a.length, 0);
+    const res = new Uint8Array(total);
+    let offset = 0;
+    for (const a of arrays) {
+      res.set(a, offset);
+      offset += a.length;
+    }
+    return res;
+  }
+
   function destroyPeer() {
-    if (live.localChannel) {
-      if (live.screen === 'watching') {
-        try { live.localChannel.postMessage({ type: 'leave' }); } catch (_) {}
+    if (live.pingTimer) {
+      clearInterval(live.pingTimer);
+      live.pingTimer = null;
+    }
+    if (live.ws) {
+      if (live.ws.readyState === 1 && live.roomId) {
+        sendRoomPacket({ type: 'leave', sender: live.clientId });
       }
+      try { live.ws.close(); } catch (_) {}
+      live.ws = null;
+    }
+    if (live.localChannel) {
       try { live.localChannel.close(); } catch (_) {}
       live.localChannel = null;
     }
-    if (live.hostConn) {
-      try { live.hostConn.close(); } catch (_) {}
-      live.hostConn = null;
-    }
-    for (const c of live.connections) {
-      try { c.close(); } catch (_) {}
-    }
-    live.connections = [];
-    if (live.peer) {
-      try { live.peer.destroy(); } catch (_) {}
-      live.peer = null;
-    }
     live.roomId = '';
+    live.onlineUsers.clear();
     live.onlineCount = 0;
     chatBar.style.display = 'none';
   }
 
-  function sendPacketToViewers(payload) {
-    for (const conn of live.connections) {
-      if (conn.open) conn.send(payload);
-    }
+  function sendRoomPacket(obj) {
+    const payloadObj = Object.assign({ sender: live.clientId }, obj);
+    const jsonStr = JSON.stringify(payloadObj);
+
     if (live.localChannel) {
-      live.localChannel.postMessage(payload);
+      try { live.localChannel.postMessage(payloadObj); } catch (_) {}
     }
+
+    if (live.ws && live.ws.readyState === 1 && live.roomId) {
+      const topic = encodeMqttStr('bb_live_room/' + live.roomId);
+      const msg = new TextEncoder().encode(jsonStr);
+      live.ws.send(encodeMqttPacket(0x30, concatBytes(topic, msg)));
+    }
+  }
+
+  function handleIncomingPacket(data) {
+    if (!data || typeof data !== 'object' || data.sender === live.clientId) return;
+
+    if (live.screen === 'broadcasting') {
+      if (data.type === 'join') {
+        live.onlineUsers.add(data.sender);
+        live.onlineCount = live.onlineUsers.size;
+        addChatMessage('Система', `Зритель вошёл в эфир (Онлайн: ${live.onlineCount})`, '#1e90ff');
+        broadcastGameState();
+      } else if (data.type === 'leave') {
+        live.onlineUsers.delete(data.sender);
+        live.onlineCount = live.onlineUsers.size;
+        broadcastGameState();
+      } else if (data.type === 'chat' && data.text) {
+        const clean = String(data.text).slice(0, 60);
+        addChatMessage('Зритель', clean, '#ffd32a');
+        sendRoomPacket({ type: 'chat_relay', author: 'Зритель', text: clean });
+      } else if (data.type === 'like') {
+        live.likes += 1;
+        sound.playLike();
+        spawnHeartEffect();
+        broadcastGameState();
+      }
+    } else if (live.screen === 'watching') {
+      if (data.type === 'state') {
+        live.remoteGrid = data.grid;
+        live.remoteScore = data.score || 0;
+        live.likes = data.likes || 0;
+        live.onlineCount = Math.max(1, data.onlineCount || 1);
+        if (data.eventLabel) {
+          spawnFloatingText(data.eventLabel, '', width * 0.5, layout.boardY + layout.boardSize * 0.4, '#ffd32a', 1.05);
+        }
+      } else if (data.type === 'chat_relay' && data.text) {
+        addChatMessage(data.author || 'Участник', String(data.text).slice(0, 60), '#ffd32a');
+      }
+    }
+  }
+
+  function openRoomTransport(roomCode, isHost) {
+    if ('BroadcastChannel' in window) {
+      const bc = new BroadcastChannel('bb_local_' + roomCode);
+      live.localChannel = bc;
+      bc.onmessage = (e) => handleIncomingPacket(e.data);
+    }
+
+    const brokers = [
+      'wss://broker.emqx' + '.io:8084/mqtt',
+      'wss://test.mosquitto' + '.org:8081/mqtt'
+    ];
+    let brokerIdx = 0;
+
+    function connectBroker() {
+      if (live.roomId !== roomCode) return;
+      const ws = new WebSocket(brokers[brokerIdx], 'mqtt');
+      ws.binaryType = 'arraybuffer';
+      live.ws = ws;
+
+      ws.onopen = () => {
+        const proto = encodeMqttStr('MQTT');
+        const flags = new Uint8Array([0x04, 0x02, 0x00, 0x3c]);
+        const cid = encodeMqttStr('bb_' + live.clientId);
+        ws.send(encodeMqttPacket(0x10, concatBytes(proto, flags, cid)));
+
+        const topicFilter = encodeMqttStr('bb_live_room/' + roomCode);
+        const subBody = concatBytes(new Uint8Array([0x00, 0x01]), topicFilter, new Uint8Array([0x00]));
+        ws.send(encodeMqttPacket(0x82, subBody));
+
+        addChatMessage('Система', isHost ? `Эфир в сети! Код: ${roomCode}` : `Подключено к ${roomCode}!`, '#2ed573');
+
+        if (isHost) {
+          broadcastGameState();
+        } else {
+          sendRoomPacket({ type: 'join' });
+        }
+
+        live.pingTimer = setInterval(() => {
+          if (ws.readyState === 1) ws.send(new Uint8Array([0xc0, 0x00]));
+        }, 25000);
+      };
+
+      ws.onmessage = (ev) => {
+        const buf = new Uint8Array(ev.data);
+        if ((buf[0] & 0xf0) === 0x30) {
+          let idx = 1;
+          while (buf[idx] & 0x80) idx++;
+          idx++;
+          const topicLen = (buf[idx] << 8) | buf[idx + 1];
+          idx += 2 + topicLen;
+          const text = new TextDecoder().decode(buf.slice(idx));
+          try {
+            handleIncomingPacket(JSON.parse(text));
+          } catch (_) {}
+        }
+      };
+
+      ws.onerror = () => {
+        if (brokerIdx + 1 < brokers.length) {
+          brokerIdx++;
+          connectBroker();
+        } else {
+          addChatMessage('Система', 'Не удалось подключиться к облаку эфиров', '#ff4757');
+        }
+      };
+    }
+
+    connectBroker();
   }
 
   function broadcastGameState(eventLabel = '') {
     if (live.screen !== 'broadcasting') return;
-    const peerViewers = live.connections.filter(c => c.open).length;
-    live.onlineCount = Math.max(live.onlineCount, peerViewers);
-    const payload = {
+    sendRoomPacket({
       type: 'state',
       grid: state.grid,
       score: state.score,
       likes: live.likes,
       onlineCount: live.onlineCount,
       eventLabel
-    };
-    sendPacketToViewers(payload);
-  }
-
-  function setupLocalChannel(roomCode, isHost) {
-    if (!('BroadcastChannel' in window)) return;
-    const bc = new BroadcastChannel('blockblast_live_' + roomCode);
-    live.localChannel = bc;
-
-    bc.onmessage = (ev) => {
-      const data = ev.data;
-      if (!data || typeof data !== 'object') return;
-
-      if (isHost) {
-        if (data.type === 'join') {
-          live.onlineCount += 1;
-          addChatMessage('Система', `Зритель зашёл в эфир (Онлайн: ${live.onlineCount})`, '#1e90ff');
-          broadcastGameState();
-        } else if (data.type === 'leave') {
-          live.onlineCount = Math.max(0, live.onlineCount - 1);
-          broadcastGameState();
-        } else if (data.type === 'chat' && data.text) {
-          addChatMessage('Зритель', data.text, '#ffd32a');
-          sendPacketToViewers({ type: 'chat', author: 'Зритель', text: data.text });
-        } else if (data.type === 'like') {
-          live.likes += 1;
-          sound.playLike();
-          spawnHeartEffect();
-          broadcastGameState();
-        }
-      } else {
-        if (data.type === 'state') {
-          live.remoteGrid = data.grid;
-          live.remoteScore = data.score || 0;
-          live.likes = data.likes || 0;
-          live.onlineCount = Math.max(1, data.onlineCount || 1);
-          if (data.eventLabel) {
-            spawnFloatingText(data.eventLabel, '', width * 0.5, layout.boardY + layout.boardSize * 0.4, '#ffd32a', 1.05);
-          }
-        } else if (data.type === 'chat') {
-          addChatMessage(data.author || 'Участник', data.text, '#ffd32a');
-        }
-      }
-    };
-
-    if (!isHost) {
-      bc.postMessage({ type: 'join' });
-    }
+    });
   }
 
   function startRealBroadcast() {
@@ -415,57 +490,15 @@
     resetGame();
     live.screen = 'broadcasting';
     live.likes = 0;
+    live.onlineUsers.clear();
     live.onlineCount = 0;
     live.chatMessages = [];
     chatBar.style.display = 'flex';
 
     const shortCode = 'BB-' + Math.floor(1000 + Math.random() * 9000);
     live.roomId = shortCode;
-    setupLocalChannel(shortCode, true);
-
-    if (typeof Peer === 'undefined') {
-      addChatMessage('Система', 'Не загружена библиотека PeerJS.', '#ff4757');
-      return;
-    }
-
-    const peer = new Peer(shortCode, PEER_CONFIG);
-    live.peer = peer;
-
-    peer.on('open', (id) => {
-      live.roomId = id;
-      addChatMessage('Система', `Эфир в онлайне! Код: ${id}`, '#2ed573');
-    });
-
-    peer.on('connection', (conn) => {
-      live.connections.push(conn);
-      conn.on('open', () => {
-        live.onlineCount = live.connections.filter(c => c.open).length;
-        addChatMessage('Система', `Зритель подключился! (Онлайн: ${live.onlineCount})`, '#1e90ff');
-        broadcastGameState();
-      });
-      conn.on('data', (data) => {
-        if (!data || typeof data !== 'object') return;
-        if (data.type === 'chat' && data.text) {
-          const clean = String(data.text).slice(0, 60);
-          addChatMessage('Зритель', clean, '#ffd32a');
-          sendPacketToViewers({ type: 'chat', author: 'Зритель', text: clean });
-        } else if (data.type === 'like') {
-          live.likes += 1;
-          sound.playLike();
-          spawnHeartEffect();
-          broadcastGameState();
-        }
-      });
-      conn.on('close', () => {
-        live.connections = live.connections.filter(c => c !== conn);
-        live.onlineCount = live.connections.filter(c => c.open).length;
-        broadcastGameState();
-      });
-    });
-
-    peer.on('error', (err) => {
-      addChatMessage('Система', `Ошибка сети: ${err.type}`, '#ff4757');
-    });
+    addChatMessage('Система', 'Запуск облачного эфира...', '#70a1ff');
+    openRoomTransport(shortCode, true);
   }
 
   function connectToRealStream(targetCode) {
@@ -481,49 +514,8 @@
     live.onlineCount = 1;
     live.chatMessages = [];
     chatBar.style.display = 'flex';
-    addChatMessage('Система', `Ищем комнату ${cleanCode}...`, '#70a1ff');
-
-    setupLocalChannel(cleanCode, false);
-
-    if (typeof Peer === 'undefined') {
-      addChatMessage('Система', 'Не загружена библиотека PeerJS.', '#ff4757');
-      return;
-    }
-
-    const peer = new Peer(PEER_CONFIG);
-    live.peer = peer;
-
-    peer.on('open', () => {
-      const conn = peer.connect(cleanCode, { reliable: true });
-      live.hostConn = conn;
-
-      conn.on('open', () => {
-        addChatMessage('Система', `Подключено к эфиру ${cleanCode}!`, '#2ed573');
-      });
-
-      conn.on('data', (data) => {
-        if (!data || typeof data !== 'object') return;
-        if (data.type === 'state') {
-          live.remoteGrid = data.grid;
-          live.remoteScore = data.score || 0;
-          live.likes = data.likes || 0;
-          live.onlineCount = Math.max(1, data.onlineCount || 1);
-          if (data.eventLabel) {
-            spawnFloatingText(data.eventLabel, '', width * 0.5, layout.boardY + layout.boardSize * 0.4, '#ffd32a', 1.05);
-          }
-        } else if (data.type === 'chat') {
-          addChatMessage(data.author || 'Участник', String(data.text).slice(0, 60), '#ffd32a');
-        }
-      });
-
-      conn.on('close', () => {
-        addChatMessage('Система', 'Стример завершил эфир.', '#ff4757');
-      });
-    });
-
-    peer.on('error', (err) => {
-      addChatMessage('Система', `Ошибка подключения (${err.type})`, '#ff4757');
-    });
+    addChatMessage('Система', `Подключение к ${cleanCode}...`, '#70a1ff');
+    openRoomTransport(cleanCode, false);
   }
 
   function sendChatFromInput() {
@@ -533,15 +525,10 @@
 
     if (live.screen === 'broadcasting') {
       addChatMessage('Стример', text, '#2ed573');
-      sendPacketToViewers({ type: 'chat', author: 'Стример', text });
+      sendRoomPacket({ type: 'chat_relay', author: 'Стример', text });
     } else if (live.screen === 'watching') {
       addChatMessage('Вы', text, '#1e90ff');
-      if (live.hostConn && live.hostConn.open) {
-        live.hostConn.send({ type: 'chat', text });
-      }
-      if (live.localChannel) {
-        live.localChannel.postMessage({ type: 'chat', text });
-      }
+      sendRoomPacket({ type: 'chat', text });
     }
   }
 
@@ -550,8 +537,7 @@
     live.likes += 1;
     spawnHeartEffect();
     if (live.screen === 'watching') {
-      if (live.hostConn && live.hostConn.open) live.hostConn.send({ type: 'like' });
-      if (live.localChannel) live.localChannel.postMessage({ type: 'like' });
+      sendRoomPacket({ type: 'like' });
     } else if (live.screen === 'broadcasting') {
       broadcastGameState();
     }
